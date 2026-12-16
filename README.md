@@ -20,6 +20,7 @@ A mod for the [Herdr](https://herdr.dev) desktop app. It replaces the shipped Fi
 - **Copy from a server:** the file is fetched in the background first (a line at the bottom of the panel says "Copying…"), then put on the clipboard. Fetched copies are kept for a day, so you can paste later.
 - **Download** goes to your Downloads folder, wherever it is (on Windows, OneDrive or another drive included).
 - **Paste / upload:** copy files or folders in File Explorer (Ctrl+C) or Finder (⌘C), then **Paste here**. Or click a row and press Ctrl+V / ⌘V: it pastes into the selected folder, beside the selected file, or into the shown folder. Dragging files onto the panel does the same.
+- **Keyboard:** click the panel or Tab to it, then ↑/↓ move between rows, Home/End jump to the first or last, → opens a folder (again: steps into it), ← closes it (again: up to its folder), Enter opens the row, Shift+F10 or the Menu key opens the right-click menu under it, Esc clears the selection or leaves a preview. The row the keys are on has a thin outline.
 - **Never overwrites:** a taken name becomes `name (1).ext`. Unfinished transfers sit in a hidden temporary folder, so a half-copied file never shows under its real name.
 - **Previews:** Markdown drawn formatted (with a Source toggle) and images fitted to the panel, from remote machines too.
 - English or Russian, following the system language.

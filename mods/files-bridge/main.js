@@ -12,7 +12,7 @@
 // Changed here: native Windows support (PowerShell and Windows' OpenSSH, windows.ps1), Copy to
 // the clipboard as a file, a reorganised menu, the real Downloads folder, the rename to files-bridge.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, TextView, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, run, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay, shared, setShared, notify, hc, appHome, home } from "herdr";
 import ICONS from "./icons.js";
 
@@ -354,8 +354,12 @@ export default class Files extends View {
       const path = r?.code === 0 ? r.stdout.trim() : "";
       if (/^[A-Za-z]:[\\/]|^\\\\/.test(path)) this.downloads = fwd(path);
     });
-    // ⌘V pastes into the selected row's folder: the panel takes the keyboard when clicked.
+    // ⌘V pastes into the selected row's folder: the panel takes the keyboard when clicked, or
+    // with Tab. The arrow keys move the selection (see treeKey), scrolled into view through
+    // treeScroll; treeBounds, the tree's place in the window, is where a keyboard-opened menu goes.
     this.keys = cx.focus_handle();
+    this.treeScroll = ScrollHandle.new();
+    this.treeBounds = null;
     const previews = `${APP()}/${PREVIEW_DIR}`;
     (WINLOCAL()
       ? ps(`$d = ${psq(previews)}; [void][IO.Directory]::CreateDirectory($d); Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-60) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue`)
@@ -468,7 +472,8 @@ export default class Files extends View {
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           font_family: settings().font_family, font_size: 12,
-          syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+          // Comments in `muted`: `dim` measured 3.3:1 on the panel, under WCAG AA's 4.5:1.
+          syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.muted, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
       } catch { if (this.file === path && key() === context) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
@@ -570,7 +575,7 @@ export default class Files extends View {
       return v_flex().flex_1().min_h(0)
         .child(div().id("files-image").flex_1().min_h(0).p(16).flex().items_center().justify_center().overflow_hidden().bg(t.canvas)
           .child(k !== null ? image(img.rel).w(Math.max(1, img.w * k)).h(Math.max(1, img.h * k)) : image(img.rel).size_full()))
-        .child(h_flex().h(34).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(12).text_color(t.dim)
+        .child(h_flex().h(34).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(12).text_color(t.muted)
           .child(div().flex_1().min_w(0).truncate().child(info))
           .child(div().id("files-open-preview").px(8).py(3).rounded(6).cursor_pointer().text_color(t.muted)
             .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -582,15 +587,80 @@ export default class Files extends View {
         .child(TextView.markdown(`md-${this.file}`, this.md).selectable(true));
     }
     if (this.code) return Editor.new(this.code).flex_1().min_h(0);
-    return div().p(12).text_color(t.dim).child(this.fileError || (IMAGE.test(this.file) ? T().loadingImage : "Loading file…"));
+    return div().p(12).text_color(t.muted).child(this.fileError || (IMAGE.test(this.file) ? T().loadingImage : "Loading file…"));
   }
 
-  // path: inside the shown folder ("" for the folder itself).
-  openMenu(path, dir) {
+  // path: inside the shown folder ("" for the folder itself). at: window pixels, else the pointer.
+  openMenu(path, dir, at = null) {
     const target = path
       ? { path: `${this.root}/${path}`, name: path.split("/").pop(), dir, on: this.on ?? null, from: this.me }
       : { path: this.root, name: this.root.split("/").pop(), dir: true, root: true, on: this.on ?? null, from: this.me };
-    openOverlay({ mod: "files-bridge", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target } });
+    openOverlay({ mod: "files-bridge", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target }, ...(at ? { at } : {}) });
+  }
+
+  // The tree's rows as drawn, top to bottom (same order and limits as rows()): what the arrow
+  // keys walk through. parent is the row's folder, "" at the top.
+  visible(prefix = "", depth = 0, out = []) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      out.push({ path, dir: entry.dir, parent: prefix });
+      if (entry.dir && this.folders.has(path)) this.visible(path, depth + 1, out);
+    }
+    return out;
+  }
+
+  // Keys in the tree, as in File Explorer and VS Code: ↑/↓ move, Home/End jump, → opens a folder
+  // (then steps into it), ← closes it (then steps out to its folder), Enter opens the row as a
+  // click does, Shift+F10 or the Menu key opens the right-click menu under it. False: not ours.
+  treeKey(k, cx) {
+    const list = this.visible();
+    const at = this.selected ? list.findIndex(r => r.path === this.selected.path) : -1, row = list[at];
+    let to = null;
+    if (k === "shift-f10" || k === "menu") {
+      if (!this.root) return false;
+      this.openMenu(row ? row.path : "", row ? row.dir : true, this.rowPoint(at));
+      return true;
+    }
+    if (!list.length) return false;
+    if (k === "down") to = at < 0 ? 0 : Math.min(at + 1, list.length - 1);
+    else if (k === "up") to = at < 0 ? list.length - 1 : Math.max(at - 1, 0);
+    else if (k === "home") to = 0;
+    else if (k === "end") to = list.length - 1;
+    else if (k === "right" && row?.dir) {
+      if (!this.folders.has(row.path)) this.toggle(row.path, cx);
+      else if (list[at + 1]?.parent === row.path) to = at + 1;
+    } else if (k === "left" && row) {
+      if (row.dir && this.folders.has(row.path)) this.toggle(row.path, cx);
+      else if (row.parent) to = list.findIndex(r => r.path === row.parent);
+    } else if (k === "enter" && row) {
+      if (row.dir) this.toggle(row.path, cx); else this.handoff(row.path, cx) || this.show(row.path, cx);
+    } else return false;
+    if (to !== null && to >= 0) {
+      this.selected = { path: list[to].path, dir: list[to].dir };
+      this.treeScroll.scroll_to_item(to);
+    }
+    cx.notify();
+    return true;
+  }
+
+  // Under row `index` of the tree (-1: its top), in window pixels; null until the pointer has
+  // crossed the tree once, and then the menu opens at the pointer.
+  rowPoint(index) {
+    const b = this.treeBounds;
+    if (!b) return null;
+    const z = settings().zoom || 1;
+    const top = 6 + (index < 0 ? 0 : (index + 1) * 28) - this.treeScroll.offset().y;
+    return { x: b.x + 28 * z, y: b.y + Math.max(0, Math.min(top, b.height / z)) * z };
+  }
+
+  // From a preview back to the tree, the selected row scrolled into view.
+  back(cx) {
+    this.show(null);
+    const i = this.selected ? this.visible().findIndex(r => r.path === this.selected.path) : -1;
+    if (i >= 0) this.treeScroll.scroll_to_item(i);
+    cx.notify();
   }
 
   // A choice made in the menu or the confirmation, for this panel.
@@ -846,16 +916,21 @@ export default class Files extends View {
       .children(list.map((it, n) => {
         if (!it) return div().mx(7).my(4).h(1).bg(t.border);
         // As Herdr's own menu: the keyboard's row (↑/↓) on `selected`, the pointer's on `hover`,
-        // so the two never look the same; red only for the destructive row. The shortcut hint is
-        // `muted`, not Herdr's `dim`: dim measured 2.8:1 on the popover, muted 5.3:1 (WCAG AA).
+        // so the two never look the same; red only for the destructive row. The shortcut hint and
+        // the red label take the row's color: at rest `muted` / `ansi1`, on a highlighted row
+        // `foreground` / `ansi9`. Measured on the popover: muted 5.3:1 at rest but 4.0:1 on
+        // `selected`, ansi1 5.9:1 at rest but 4.5:1 on `selected`; the brighter pair stays above
+        // 5.8:1 (WCAG AA 4.5:1). Herdr's `dim` (2.8:1) is never used for text.
         const i = items.indexOf(it), danger = it[0] === "delete" || it[0] === "trash";
+        const rest = danger ? t.ansi1 : t.muted, lit = danger ? t.ansi9 : t.foreground;
         const icon = it[2] ? svg(it[2].includes("/") ? it[2] : `${DIR}/${it[2]}`).size(14).flex_none().text_color(danger ? t.ansi1 : t.muted) : div().w(14).flex_none();
-        return h_flex().id(`fm-${n}`).h(MENU_ROW).px(8).gap(9).rounded(7).items_center().cursor_pointer()
-          .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        const label = div().flex_1().min_w(0).truncate().child(it[1]);
+        return h_flex().id(`fm-${n}`).h(MENU_ROW).px(8).gap(9).rounded(7).items_center().cursor_pointer().text_color(rest)
+          .when(i === this.at, el => el.bg(t.selected).text_color(lit)).hover(s => s.bg(t.hover).text_color(lit))
           .on_click(() => choose(it))
           .child(icon)
-          .child(div().flex_1().min_w(0).truncate().text_color(danger ? t.ansi1 : t.foreground).child(it[1]))
-          .when(Boolean(it[3]), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(it[3])));
+          .child(danger ? label : label.text_color(t.foreground))
+          .when(Boolean(it[3]), el => el.child(div().flex_none().text_size(11).child(it[3])));
       }));
   }
 
@@ -893,8 +968,8 @@ export default class Files extends View {
     return v_flex().id("files-ask").track_focus(this.handle).size_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
       .child(div().text_size(14).font_semibold().truncate().child(title))
-      .child(div().pt(4).text_size(12).text_color(t.dim).truncate().child(T().in(where)))
-      .child(div().pt(14).pb(6).text_size(11.5).text_color(t.dim).child(T().nameLabel))
+      .child(div().pt(4).text_size(12).text_color(t.muted).truncate().child(T().in(where)))
+      .child(div().pt(14).pb(6).text_size(11.5).text_color(t.muted).child(T().nameLabel))
       .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(this.askError ? t.ansi1 : t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
       .child(div().h(18).pt(4).text_size(11.5).text_color(t.ansi1).child(this.askError ?? ""))
       .child(h_flex().flex_1().items_end().justify_end().gap(8)
@@ -920,7 +995,7 @@ export default class Files extends View {
       })
       .child(div().font_semibold().text_size(14).text_color(t.foreground).truncate().child(T().askDelete(c.dir, c.name)))
       .child(div().text_size(12).text_color(t.muted).truncate().child(c.on ? `${c.on}:${c.path}` : c.path))
-      .child(div().text_size(12).text_color(t.dim).child(`${c.on ? `${T().remoteDelete} ` : ""}${T().deleteDetail(c.dir)}`))
+      .child(div().text_size(12).text_color(t.muted).child(`${c.on ? `${T().remoteDelete} ` : ""}${T().deleteDetail(c.dir)}`))
       .child(h_flex().flex_1().items_end().justify_end().gap(8)
         .child(button("no", T().cancel, t.popover, t.foreground, t.input, () => closeOverlay(props().overlay)))
         .child(button("yes", T().confirmDelete, t.ansi1, t.background, t.ansi1, yes)));
@@ -936,11 +1011,16 @@ export default class Files extends View {
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
+      // The selected row has a 1px `ring` outline while the panel has the keyboard, so the arrow
+      // keys' place shows; every row keeps a clear 1px border so nothing shifts when it appears.
+      const selected = this.selected?.path === path;
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
-        .when(this.selected?.path === path, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .border_1().border_color(selected && this.focusedNow ? t.ring : "#00000000")
+        .when(selected, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.select(path, entry.dir); entry.dir ? this.toggle(path, cx) : this.handoff(path, cx) || this.show(path, cx); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.select(path, entry.dir); cx.notify(); this.openMenu(path, entry.dir); })
         .on_drop((e, cx) => { cx.stop_propagation(); this.drop(e.paths, entry.dir ? path : prefix, cx); })
+        // The chevron stays `dim`: it is a glyph, not text, and needs 3:1 (it measures 3.3:1).
         .child(entry.dir ? svg(`${DIR}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(image(icon(path, entry.dir, open, dark)).size(16).flex_none())
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -957,33 +1037,39 @@ export default class Files extends View {
     this.take(cx);
     if (key() !== this.context) this.refresh(cx);
     const t = theme(), dark = Boolean(settings().dark);
-    return v_flex().id("files").track_focus(this.keys).size_full().min_h(0)
+    this.focusedNow = this.keys.is_focused();
+    return v_flex().id("files").track_focus(this.keys).tab_index(0).size_full().min_h(0)
       .on_key_down((e, cx) => {
-        if ((e.keystroke === "cmd-v" || (WINLOCAL() && e.keystroke === "ctrl-v"))) { cx.stop_propagation(); this.pasteKey(cx); }
-        else if (e.keystroke === "escape" && this.selected) { cx.stop_propagation(); this.selected = null; cx.notify(); }
+        const k = e.keystroke;
+        if (k === "cmd-v" || (WINLOCAL() && k === "ctrl-v")) { cx.stop_propagation(); this.pasteKey(cx); }
+        else if (this.file) { if (k === "escape") { cx.stop_propagation(); this.back(cx); } }
+        else if (k === "escape" && this.selected) { cx.stop_propagation(); this.selected = null; cx.notify(); }
+        else if (this.treeKey(k, cx)) cx.stop_propagation();
       })
       // Sizes arrive in window points; element sizes are given at zoom 1.
       .on_size_change((size, cx) => {
         const z = settings().zoom || 1, w = size.width / z, h = size.height / z;
         if (w !== this.size?.width || h !== this.size?.height) { this.size = { width: w, height: h }; cx.notify(); }
       })
-      .rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      // With the keyboard here and no row selected (Tab just landed), the panel's own border shows it.
+      .rounded(10).overflow_hidden().bg(t.background).border_1().border_color(this.focusedNow && !this.selected && !this.file ? t.ring : t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
         .child(div().font_semibold().child("Files"))
-        .child(h_flex().flex_1().min_w(0).gap(6).justify_end().items_center().text_size(12).text_color(t.dim)
+        .child(h_flex().flex_1().min_w(0).gap(6).justify_end().items_center().text_size(12).text_color(t.muted)
           .when(Boolean(this.file), el => el.child(image(icon(this.file, false, false, dark)).size(14).flex_none()))
           .child(div().min_w(0).truncate().child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
           .when(this.md !== null && Boolean(this.file), el => el.child(div().id("files-md-toggle").flex_none().px(8).py(2).ml(4).rounded(6).border_1().border_color(t.border)
             .cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { this.source = !this.source; cx.notify(); })
             .child(this.source ? T().preview : T().source)))))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6)
+      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).track_scroll(this.treeScroll)
+        .on_mouse_move(e => { this.treeBounds = e.bounds; })
         .on_mouse_down("left", (_e, cx) => { this.selected = null; this.keys.focus(); cx.notify(); })
         .on_mouse_down("right", () => this.root && this.openMenu("", true))
         .on_drop((e, cx) => this.drop(e.paths, "", cx)).children(this.rows("", 0, [], t, dark))
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.muted).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.muted).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.preview(t)))
       .when(this.jobs.length > 0, el => el.child(h_flex().h(30).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(12).text_color(t.muted)
         .child(svg(`${DIR}/spinner.svg`).size(12).flex_none().text_color(t.working).spin(900))
