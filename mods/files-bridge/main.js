@@ -267,12 +267,14 @@ const CAN_CLIP = () => WINLOCAL() || window()?.platform === "macos";
 const PASTE_KEY = () => window()?.platform === "macos" ? "⌘V" : "Ctrl+V";
 const SHOW_ICON = () => WINLOCAL() ? "folder.svg" : "finder.svg";
 const MENU = (target, t = T()) => target.root
-  ? [["paste", t.pasteHere, "paste.svg", PASTE_KEY()], ["copy", t.copyPath, null], null,
+  ? [["paste", t.pasteHere, "paste.svg", PASTE_KEY()], ["copy", t.copyPath, "link.svg"], null,
      ["new-file", t.newFile, "file-plus.svg"], ["new-folder", t.newFolder, "folder-plus.svg"]]
   : [
       // The file itself on the clipboard, for Finder / File Explorer or Paste here.
       ...(CAN_CLIP() ? [["copy-file", t.copyFile(target.dir), "copy.svg"]] : []),
-      ["copy", t.copyPath, null],
+      // A link, not a second copy glyph: the path is an address, and two identical glyphs on
+      // the top two rows would invite the wrong one.
+      ["copy", t.copyPath, "link.svg"],
       // On a folder: into it; on a file: beside it.
       ["paste", t.pasteHere, "paste.svg", PASTE_KEY()],
       // Another machine: download it here. This computer: show it in Explorer/Finder instead.
