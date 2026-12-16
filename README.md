@@ -66,7 +66,7 @@ By hand: copy `mods/files-bridge` to `~/.config/herdr-app/mods/` (on Windows `%U
 
 **macOS**: `scp` and the tools that come with macOS.
 
-**Remote machines**: added to Herdr through ssh, with a key or an agent (no password prompts: transfers run with `BatchMode=yes`). A Unix shell with `sh`, `mktemp`, `mv`, `ln`, `rm`, and SFTP enabled (the default in OpenSSH).
+**Remote machines**: added to Herdr through ssh, with a key or an agent (no password prompts: transfers run with `BatchMode=yes`; see [Setting up an ssh key](#setting-up-an-ssh-key)). A Unix shell with `sh`, `mktemp`, `mv`, `ln`, `rm`, and SFTP enabled (the default in OpenSSH).
 
 Linux desktops are not supported.
 
@@ -88,6 +88,49 @@ Test-Path "$env:SystemRoot\System32\OpenSSH\scp.exe"
   ```
 
 Then restart Herdr so it picks up `scp`.
+
+### Setting up an ssh key
+
+Transfers can't type a password, so the server has to let you in with a key. Skip this if `ssh -o BatchMode=yes user@server echo ok` already prints `ok`.
+
+1. **Make a key** (once per computer). Press Enter at each question; a passphrase is optional (see step 4):
+
+   ```powershell
+   ssh-keygen -t ed25519
+   ```
+
+   It writes `id_ed25519` (private, never share it) and `id_ed25519.pub` (public) in `%USERPROFILE%\.ssh` on Windows, `~/.ssh` on macOS.
+
+2. **Put the public key on the server.** This asks for the server's password one last time.
+
+   Windows (PowerShell):
+
+   ```powershell
+   $key = (Get-Content -Raw "$env:USERPROFILE\.ssh\id_ed25519.pub").Trim()
+   ssh user@server "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '$key' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+   ```
+
+   macOS:
+
+   ```sh
+   ssh-copy-id user@server
+   ```
+
+3. **Check it:** `ssh -o BatchMode=yes user@server echo ok` should print `ok` without asking anything.
+
+4. **Only if you set a passphrase:** load the key into the ssh agent so nothing prompts.
+   - Windows, PowerShell as administrator, once: `Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent`. Then, as yourself: `ssh-add`.
+   - macOS: `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`.
+
+5. **Optional, a short name:** add the server to `%USERPROFILE%\.ssh\config` (Windows) or `~/.ssh/config` (macOS) so `ssh myserver` works:
+
+   ```
+   Host myserver
+     HostName 203.0.113.10
+     User ubuntu
+   ```
+
+Then add the server as a machine in Herdr, by that name or by `user@server`.
 
 ## What it runs
 
