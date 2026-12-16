@@ -2,7 +2,7 @@
 
 **Herdr's Files panel with file transfer, on Windows and macOS.** Right-click a file or folder on a remote machine to copy it and paste it straight into File Explorer or Finder, or download it. Copy files on your computer and paste them into a folder on the server. Rename, delete or copy a path. It works the same on this computer and on remote machines your spaces run on over ssh. Files and folders show VS Code's colored icons.
 
-![Files Bridge menu](preview.png?v=2)
+![Files Bridge menu](https://raw.githubusercontent.com/Flabib/herdr-files-bridge/a0c93d9/preview.png)
 
 A mod for the [Herdr](https://herdr.dev) desktop app. It replaces the shipped Files panel.
 
