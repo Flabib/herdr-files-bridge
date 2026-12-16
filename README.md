@@ -61,7 +61,7 @@ By hand: copy `mods/files-bridge` to `~/.config/herdr-app/mods/` (on Windows `%U
 **Windows 10 or 11**, nothing to install beyond Herdr:
 
 - Windows PowerShell 5.1 (built in). The mod runs it with `-ExecutionPolicy Bypass`; if your organization blocks that by Group Policy, the mod can't work.
-- OpenSSH Client (built in on Windows 10 1809 and later; check Settings → System → Optional features). Transfers use `C:\Windows\System32\OpenSSH\scp.exe`.
+- OpenSSH Client, for transfers (`C:\Windows\System32\OpenSSH\scp.exe`). It comes with Windows 10 1809 and later and is usually on already. See [Turning on OpenSSH Client](#turning-on-openssh-client) if it isn't.
 - No WSL and no Git Bash. Git for Windows is only used, if it is there, for the change marks in the tree.
 
 **macOS**: `scp` and the tools that come with macOS.
@@ -69,6 +69,25 @@ By hand: copy `mods/files-bridge` to `~/.config/herdr-app/mods/` (on Windows `%U
 **Remote machines**: added to Herdr through ssh, with a key or an agent (no password prompts: transfers run with `BatchMode=yes`). A Unix shell with `sh`, `mktemp`, `mv`, `ln`, `rm`, and SFTP enabled (the default in OpenSSH).
 
 Linux desktops are not supported.
+
+### Turning on OpenSSH Client
+
+Check first, in PowerShell:
+
+```powershell
+Test-Path "$env:SystemRoot\System32\OpenSSH\scp.exe"
+```
+
+`True` means it's there and there's nothing to do. If it says `False`, turn it on in one of these ways:
+
+- **Settings:** on Windows 11, Settings → System → Optional features → View features (next to "Add an optional feature"), search for **OpenSSH Client**, tick it, then Next → Add. On Windows 10: Settings → Apps → Optional features → Add a feature → **OpenSSH Client** → Install.
+- **PowerShell as administrator** (right-click Start → Terminal (Admin)):
+
+  ```powershell
+  Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
+  ```
+
+Then restart Herdr so it picks up `scp`.
 
 ## What it runs
 
