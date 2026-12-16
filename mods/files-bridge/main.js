@@ -1,17 +1,76 @@
-// Files Transfer: Herdr's Files panel with VS Code's Material Icon Theme icons and file transfer.
+// Files Bridge: Herdr's Files panel with file transfer between this computer and the machines
+// your spaces run on (over ssh), on macOS and Windows, with VS Code's Material Icon Theme icons.
 // A lazy file browser for the focused pane's folder, with bounded read-only previews, and a
-// right-click menu that downloads, uploads (paste from Finder, or drop), copies paths, creates,
-// renames, moves to the Trash (here) or deletes (remote),
-// on this computer or on the remote machine the space runs on (over ssh).
+// right-click menu: copy (the file itself, for Finder or File Explorer), copy path, paste
+// (upload), download, show in Finder/Explorer, rename, move to the Trash/Recycle Bin (here) or
+// delete (remote).
 //
-// Based on File Icons by amster93 (https://github.com/amster93/herdr-file-icons, Apache-2.0),
-// itself modified from Herdr's shipped `files` mod (https://github.com/herdrdev/herdr-app,
-// Apache-2.0). Added here: the menu, transfers, create/rename/trash/delete, drop, previews,
-// English/Russian text.
+// Modified by Flabib (https://github.com/Flabib/herdr-files-bridge, Apache-2.0) from Files
+// Transfer by vladimiryakimenko (https://github.com/vladimiryakimenko/herdr-files-transfer,
+// Apache-2.0), itself based on File Icons by amster93 (https://github.com/amster93/herdr-file-icons,
+// Apache-2.0) and Herdr's shipped `files` mod (https://github.com/herdrdev/herdr-app, Apache-2.0).
+// Changed here: native Windows support (PowerShell and Windows' OpenSSH, windows.ps1), Copy to
+// the clipboard as a file, a reorganised menu, the real Downloads folder, the rename to files-bridge.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, run, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay, shared, setShared, notify, hc, appHome, home } from "herdr";
 import ICONS from "./icons.js";
+
+// Windows (no WSL), fully native: everything on this computer runs through PowerShell, Windows'
+// own OpenSSH scp and Explorer, never Git Bash (sh, cp, mktemp, ln, rm). Transfers and
+// free-name placing are in windows.ps1. Local paths are kept with forward slashes inside the
+// mod (C:/Users/...), which PowerShell, scp, git and readTextFile all accept, and turned back
+// into backslashes only for Explorer and what the person copies. Commands on a remote machine
+// still run there (exec with `on`), as on macOS. The macOS pieces (osascript, pbcopy, open,
+// trash, sips, defaults) are replaced too.
+const WINLOCAL = () => window()?.platform === "windows" && !settings()?.wsl;
+const here = on => !on && WINLOCAL();
+const fwd = p => typeof p === "string" ? p.replace(/\\/g, "/") : p;
+const native = p => WINLOCAL() ? p.replace(/\//g, "\\") : p;
+const HOME = () => WINLOCAL() ? fwd(home()) : home();
+const APP = () => WINLOCAL() ? fwd(appHome()) : appHome();
+const WIN_SCRIPT = () => `${APP()}/mods/files-bridge/windows.ps1`;
+const psq = s => "'" + String(s).replace(/['‘’‚‛]/g, "$&$&") + "'";
+// -EncodedCommand (UTF-16LE, base64) carries any file name through untouched by command-line quoting.
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function utf16base64(s) {
+  const b = [];
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); b.push(c & 255, c >> 8); }
+  let out = "";
+  for (let i = 0; i < b.length; i += 3) {
+    const n = (b[i] << 16) | ((b[i + 1] ?? 0) << 8) | (b[i + 2] ?? 0);
+    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (i + 1 < b.length ? B64[(n >> 6) & 63] : "=") + (i + 2 < b.length ? B64[n & 63] : "=");
+  }
+  return out;
+}
+const ps = (script, timeout) => exec("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+  utf16base64("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; " + script)],
+  timeout ? { timeout } : undefined);
+// What the macOS build does with rm -rf / mv / mkdir -p on this computer.
+const rmHere = (...paths) => WINLOCAL()
+  ? ps(paths.map(p => `Remove-Item -LiteralPath ${psq(p)} -Recurse -Force -ErrorAction SilentlyContinue`).join("; "))
+  : exec("rm", ["-rf", "--", ...paths]);
+const mvHere = (a, b) => WINLOCAL()
+  ? ps(`$ErrorActionPreference = 'Stop'; Move-Item -LiteralPath ${psq(a)} -Destination ${psq(b)}`)
+  : exec("mv", [a, b]);
+const mkdirHere = p => WINLOCAL()
+  ? ps(`$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory(${psq(p)})`)
+  : exec("mkdir", ["-p", p]);
+// Starts windows.ps1 detached (a transfer outlives exec's 30 s), its job written next to the status file.
+async function winDetached(op, job) {
+  const file = `${job.status}.json`, dir = job.status.slice(0, job.status.lastIndexOf("/"));
+  const quoted = p => psq(`"${native(p)}"`);
+  const r = await ps(`$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory(${psq(dir)}); `
+    + `[IO.File]::WriteAllText(${psq(file)}, ${psq(JSON.stringify(job))}); `
+    + `Start-Process -WindowStyle Hidden -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList `
+    + `'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',${quoted(WIN_SCRIPT())},'-Op','${op}','-Job',${quoted(file)}`);
+  if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
+}
+// New file / new folder / rename on this computer; each refuses to replace what is there (exit 17).
+const WIN_MAKE_FILE = p => `$p = ${psq(p)}; if (Test-Path -LiteralPath $p) { exit 17 }; try { [IO.File]::Open($p, 'CreateNew').Dispose() } catch { if (Test-Path -LiteralPath $p) { exit 17 }; throw }`;
+const WIN_MAKE_FOLDER = p => `$p = ${psq(p)}; if (Test-Path -LiteralPath $p) { exit 17 }; [void][IO.Directory]::CreateDirectory($p)`;
+// A rename that only changes case is the same entry on Windows: it goes through a temporary name.
+const WIN_MOVE = (a, b) => `$a = ${psq(a)}; $b = ${psq(b)}; if ($a -ieq $b) { $t = $a + '.herdr-rename'; Move-Item -LiteralPath $a -Destination $t; Move-Item -LiteralPath $t -Destination $b; exit 0 }; if (Test-Path -LiteralPath $b) { exit 17 }; Move-Item -LiteralPath $a -Destination $b`;
 
 // Right-click menu on a file or folder: download it to ~/Downloads (scp from a remote
 // machine, cp here), paste files copied in Finder into it (upload), copy its path, show it
@@ -19,8 +78,8 @@ import ICONS from "./icons.js";
 // and the confirmation are this mod opened as a popup / dialog (props().menu, .confirm);
 // they hand the choice to the panel that opened them through shared "files.request", since
 // an overlay's tasks end when it closes and a transfer can take long.
-const REQUEST = "files-transfer.request";
-const LANG_KEY = "files-transfer.lang";
+const REQUEST = "files-bridge.request";
+const LANG_KEY = "files-bridge.lang";
 const MENU_ROW = 31;
 // Our temporary folders, never listed in the tree.
 const TEMP = /^\.herdr-(upload|download)\./;
@@ -84,6 +143,14 @@ const out = [];
 if (urls) for (let i = 0; i < urls.count; i++) out.push(urls.objectAtIndex(i).path.js);
 JSON.stringify(out);`;
 
+// macOS: puts the file at argv[0] on the general pasteboard, as Finder's ⌘C does.
+const CLIPBOARD_SET = `ObjC.import("AppKit");
+function run(argv) {
+  const pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  if (!pb.writeObjects($.NSArray.arrayWithObject($.NSURL.fileURLWithPath(argv[0])))) throw new Error("Couldn't write to the clipboard");
+}`;
+
 // The ssh target behind a Herdr machine name (hc machine ls: "dev@host" or an ssh-config alias).
 async function sshTarget(machine) {
   const r = await hc(["machine", "ls", "--json"]);
@@ -96,7 +163,9 @@ async function sshTarget(machine) {
 const STRINGS = {
   en: {
     pasteHere: "Paste here", pasteInto: "Paste into this folder", pasteBeside: "Paste here",
-    download: "Download to Downloads", downloadFolder: "Download folder to Downloads",
+    copyFile: () => "Copy", copied: (n) => `Copied ${n}`, copying: (n) => `Copying ${n}…`,
+    copiedBody: "Paste it in Finder, or into a folder here (⌘V).", copyFailed: (n) => `Couldn't copy ${n}`,
+    download: "Download", downloadFolder: "Download",
     copyPath: "Copy path", reveal: "Reveal in Finder", delete: "Delete…",
     pathCopied: "Path copied", nothingToPaste: "Nothing to paste",
     nothingToPasteBody: "Copy a file or folder in Finder (⌘C), then choose Paste.",
@@ -110,17 +179,19 @@ const STRINGS = {
     uploading: (n) => `Uploading ${n}…`, downloading: (n) => `Downloading ${n}…`, transferring: (n) => `Transferring ${n}…`,
     source: "Source", preview: "Preview", openInPreview: "Open in Preview", loadingImage: "Loading image…",
     imageTooBig: (n) => `Image is too large to preview (${n})`, imageFailed: "Couldn't show this image",
-    newFile: "New file…", newFolder: "New folder…", rename: "Rename…", moveToTrash: "Move to Trash",
+    newFile: "New file…", newFolder: "New folder…", rename: "Rename…", moveToTrash: "Delete",
     newFileTitle: "New file", newFolderTitle: "New folder", renameTitle: (n) => `Rename “${n}”`,
     nameLabel: "Name", create: "Create", save: "Rename", in: (p) => `In ${p}`,
-    badName: "Enter a name without “/”", exists: (n) => `“${n}” already exists`,
+    badName: "Enter a name without “/”", badWinName: "A name can't contain \\ / : * ? \" < > |", exists: (n) => `“${n}” already exists`,
     created: (n) => `Created ${n}`, renamed: (a, b) => `Renamed ${a} → ${b}`, trashed: (n) => `Moved ${n} to the Trash`,
     createFailed: (n) => `Couldn't create ${n}`, renameFailed: (n) => `Couldn't rename ${n}`, trashFailed: (n) => `Couldn't move ${n} to the Trash`,
     remoteDelete: "This machine has no Trash: it will be deleted permanently.",
   },
   ru: {
     pasteHere: "Вставить сюда", pasteInto: "Вставить в эту папку", pasteBeside: "Вставить рядом",
-    download: "Скачать в Загрузки", downloadFolder: "Скачать папку в Загрузки",
+    copyFile: () => "Скопировать", copied: (n) => `Скопировано: ${n}`, copying: (n) => `Копируется ${n}…`,
+    copiedBody: "Вставьте в Finder или в папку здесь (⌘V).", copyFailed: (n) => `Не удалось скопировать ${n}`,
+    download: "Скачать", downloadFolder: "Скачать",
     copyPath: "Скопировать путь", reveal: "Показать в Finder", delete: "Удалить…",
     pathCopied: "Путь скопирован", nothingToPaste: "Нечего вставить",
     nothingToPasteBody: "Скопируйте файл или папку в Finder (⌘C), потом выберите «Вставить».",
@@ -135,16 +206,28 @@ const STRINGS = {
     uploading: (n) => `Загружается ${n}…`, downloading: (n) => `Скачивается ${n}…`, transferring: (n) => `Передаётся: ${n}…`,
     source: "Код", preview: "Просмотр", openInPreview: "Открыть в Просмотре", loadingImage: "Загружается изображение…",
     imageTooBig: (n) => `Изображение слишком большое для просмотра (${n})`, imageFailed: "Не удалось показать изображение",
-    newFile: "Новый файл…", newFolder: "Новая папка…", rename: "Переименовать…", moveToTrash: "В Корзину",
+    newFile: "Новый файл…", newFolder: "Новая папка…", rename: "Переименовать…", moveToTrash: "Удалить",
     newFileTitle: "Новый файл", newFolderTitle: "Новая папка", renameTitle: (n) => `Переименовать «${n}»`,
     nameLabel: "Имя", create: "Создать", save: "Переименовать", in: (p) => `В папке ${p}`,
-    badName: "Введите имя без «/»", exists: (n) => `«${n}» уже существует`,
+    badName: "Введите имя без «/»", badWinName: "Имя не может содержать \\ / : * ? \" < > |", exists: (n) => `«${n}» уже существует`,
     created: (n) => `Создано: ${n}`, renamed: (a, b) => `Переименовано: ${a} → ${b}`, trashed: (n) => `В Корзине: ${n}`,
     createFailed: (n) => `Не удалось создать ${n}`, renameFailed: (n) => `Не удалось переименовать ${n}`, trashFailed: (n) => `Не удалось переместить ${n} в Корзину`,
     remoteDelete: "На этой машине нет Корзины: удаление навсегда.",
   },
 };
-const T = () => STRINGS[shared(LANG_KEY)] ?? STRINGS.en;
+const WIN_STRINGS = {
+  en: { copiedBody: "Paste it in File Explorer, or into a folder here (Ctrl+V).",
+    reveal: "Show in Explorer", trashed: (n) => `Moved ${n} to the Recycle Bin`,
+    trashFailed: (n) => `Couldn't move ${n} to the Recycle Bin`, openInPreview: "Open",
+    nothingToPasteBody: "Copy a file or folder in File Explorer (Ctrl+C), then choose Paste." },
+  ru: { copiedBody: "Вставьте в Проводнике или в папку здесь (Ctrl+V).",
+    reveal: "Показать в Проводнике", openInPreview: "Открыть",
+    nothingToPasteBody: "Скопируйте файл или папку в Проводнике (Ctrl+C), потом выберите «Вставить»." },
+};
+const T = () => {
+  const lang = STRINGS[shared(LANG_KEY)] ? shared(LANG_KEY) : "en";
+  return WINLOCAL() ? { ...STRINGS[lang], ...WIN_STRINGS[lang] } : STRINGS[lang];
+};
 
 // Previews: Markdown is drawn formatted (with a Source toggle); images are copied into the
 // app folder first, because image() only reads from there, and the formats GPUI can't draw
@@ -152,7 +235,8 @@ const T = () => STRINGS[shared(LANG_KEY)] ?? STRINGS.en;
 const MARKDOWN = /\.(md|markdown|mdx)$/i;
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|tiff?|heic|heif|avif)$/i;
 const CONVERT = /\.(ico|tiff?|heic|heif|avif)$/i;
-const PREVIEW_DIR = "data/files-transfer/preview";
+const PREVIEW_DIR = "data/files-bridge/preview";
+const CLIP_DIR = "data/files-bridge/clip";
 const MAX_IMAGE = 50 * 1024 * 1024;
 // Preview Plus (linziyanleo/herdr-mods), when the layout pairs it with this panel in a stack
 // (this block's props.previewStack names the stack, its child "preview-plus" shows the file):
@@ -165,25 +249,43 @@ const bytesText = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFix
 
 const parentOf = path => path.slice(0, path.lastIndexOf("/")) || "/";
 
-// A menu row is [action, label, icon]; null draws a divider.
+// Windows: an image's size, and a PNG copy for formats GPUI can't draw (ICO, TIFF).
+async function winImage(file, png) {
+  const save = png ? `$i.Save(${psq(native(png))}, [System.Drawing.Imaging.ImageFormat]::Png); ` : "";
+  const r = await ps(`Add-Type -AssemblyName System.Drawing; $i = [System.Drawing.Image]::FromFile(${psq(native(file))}); try { ${save}'{0} {1}' -f $i.Width, $i.Height } finally { $i.Dispose() }`);
+  if (r.code !== 0) throw new Error(T().imageFailed);
+  const [w, h] = r.stdout.trim().split(" ").map(Number);
+  return { w: w || null, h: h || null };
+}
+
+// A menu row is [action, label, icon, shortcut?]; null draws a divider; a null icon leaves the
+// slot empty so labels align.
+// Clipboard actions first (what is used most), then the one transfer or reveal, then rename,
+// then the one destructive action, alone and in red.
+// Copy as a file needs this computer's clipboard: Windows (PowerShell) or macOS (osascript).
+const CAN_CLIP = () => WINLOCAL() || window()?.platform === "macos";
+const PASTE_KEY = () => window()?.platform === "macos" ? "⌘V" : "Ctrl+V";
+const SHOW_ICON = () => WINLOCAL() ? "folder.svg" : "finder.svg";
 const MENU = (target, t = T()) => target.root
-  ? [["paste", t.pasteHere, "paste.svg"], ["copy", t.copyPath, "copy.svg"], null,
+  ? [["paste", t.pasteHere, "paste.svg", PASTE_KEY()], ["copy", t.copyPath, null], null,
      ["new-file", t.newFile, "file-plus.svg"], ["new-folder", t.newFolder, "folder-plus.svg"]]
   : [
-      ["download", target.dir ? t.downloadFolder : t.download, "download.svg"],
-      ["paste", target.dir ? t.pasteInto : t.pasteBeside, "paste.svg"],
-      ["copy", t.copyPath, "copy.svg"],
-      ...(target.on ? [] : [["reveal", t.reveal, "finder.svg"]]),
+      // The file itself on the clipboard, for Finder / File Explorer or Paste here.
+      ...(CAN_CLIP() ? [["copy-file", t.copyFile(target.dir), "copy.svg"]] : []),
+      ["copy", t.copyPath, null],
+      // On a folder: into it; on a file: beside it.
+      ["paste", t.pasteHere, "paste.svg", PASTE_KEY()],
+      // Another machine: download it here. This computer: show it in Explorer/Finder instead.
+      target.on ? ["download", target.dir ? t.downloadFolder : t.download, "download.svg"] : ["reveal", t.reveal, SHOW_ICON()],
       null,
-      ["new-file", t.newFile, "file-plus.svg"],
-      ["new-folder", t.newFolder, "folder-plus.svg"],
-      ["rename", t.rename, "pen.svg"],
+      ["rename", t.rename, "square-pen.svg"],
       null,
       // Here: the Trash (Put Back works); another machine has none, so it asks and deletes.
       target.on ? ["delete", t.delete, "trash.svg"] : ["trash", t.moveToTrash, "trash.svg"],
     ];
 // A name typed for a new entry or a rename: one path component.
-const validName = (n) => n !== "" && n !== "." && n !== ".." && !/[\/\u0000-\u001f]/.test(n);
+// A folder on Windows also refuses \ : * ? " < > | (a \ would be a path into another folder).
+const validName = (n, win) => n !== "" && n !== "." && n !== ".." && !/[\/\u0000-\u001f]/.test(n) && !(win && /[\\:*?"<>|]/.test(n));
 // Run on the entry's machine. Each refuses to replace what is there (exit 17).
 const MAKE_FILE = 'set -C; [ -e "$1" ] || [ -L "$1" ] && exit 17; : > "$1"';
 const MAKE_FOLDER = '[ -e "$1" ] || [ -L "$1" ] && exit 17; mkdir -- "$1"';
@@ -194,12 +296,13 @@ function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  const cwd = pane?.cwd || f?.cwd || space?.folder;
+  return { cwd: !on && WINLOCAL() ? fwd(cwd) : cwd, on };
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
-const DIR = "mods/files-transfer";
+const DIR = "mods/files-bridge";
 
 // Material Icon Theme's rules, as VS Code applies them: names match case-insensitively; a
 // path rule (".github/workflows") beats a name, a name beats an extension, and the longest
@@ -222,8 +325,9 @@ function icon(path, dir, open, dark) {
 }
 
 async function directory(path, on) {
-  if (!on && window()?.platform === "windows") {
-    const r = await exec("powershell", ["-NoProfile", "-Command", "& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) } }) | ConvertTo-Json -Compress }", path]);
+  if (!on && WINLOCAL()) {
+    // As Herdr's shipped Files panel: UTF-8 output, the path quoted into the script, directory links as folders.
+    const r = await ps("& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } " + psq(native(path)));
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
@@ -243,13 +347,32 @@ export default class Files extends View {
     // Which panel a menu choice is for: the one that opened the menu.
     this.me = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     this.jobs = [];
+    // Windows: the Downloads folder wherever it was moved (OneDrive, another drive); until it is
+    // known, and on macOS, ~/Downloads.
+    if (WINLOCAL()) cx.spawn(async () => {
+      const r = await ps("(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path").catch(() => null);
+      const path = r?.code === 0 ? r.stdout.trim() : "";
+      if (/^[A-Za-z]:[\\/]|^\\\\/.test(path)) this.downloads = fwd(path);
+    });
     // ⌘V pastes into the selected row's folder: the panel takes the keyboard when clicked.
     this.keys = cx.focus_handle();
-    exec("sh", ["-c", 'mkdir -p "$1" && find "$1" -mindepth 1 -mmin +60 -delete', "clean", `${appHome()}/${PREVIEW_DIR}`]).catch(() => {});
+    const previews = `${APP()}/${PREVIEW_DIR}`;
+    (WINLOCAL()
+      ? ps(`$d = ${psq(previews)}; [void][IO.Directory]::CreateDirectory($d); Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-60) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue`)
+      : exec("sh", ["-c", 'mkdir -p "$1" && find "$1" -mindepth 1 -mmin +60 -delete', "clean", previews])).catch(() => {});
+    // Remote files copied to the clipboard are staged here; kept a day so a later paste still finds them.
+    if (WINLOCAL()) ps(`$d = ${psq(`${APP()}/${CLIP_DIR}`)}; if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }`).catch(() => {});
+    else if (window()?.platform === "macos") exec("find", [`${APP()}/${CLIP_DIR}`, "-mindepth", "1", "-maxdepth", "1", "-mtime", "+0", "-exec", "rm", "-rf", "{}", "+"]).catch(() => {});
     this.selected = null; // { path, dir } inside the shown folder
     cx.spawn(async cx => {
-      const r = await exec("defaults", ["read", "-g", "AppleLanguages"]).catch(() => null);
-      const lang = /^\W*"?ru/m.test(r?.stdout?.split("\n").find(l => /\w/.test(l) && !/^\s*\(/.test(l)) ?? "") ? "ru" : "en";
+      let lang;
+      if (WINLOCAL()) {
+        const r = await ps("(Get-UICulture).Name").catch(() => null);
+        lang = /^ru/i.test(r?.stdout?.trim() ?? "") ? "ru" : "en";
+      } else {
+        const r = await exec("defaults", ["read", "-g", "AppleLanguages"]).catch(() => null);
+        lang = /^\W*"?ru/m.test(r?.stdout?.split("\n").find(l => /\w/.test(l) && !/^\s*\(/.test(l)) ?? "") ? "ru" : "en";
+      }
       if (shared(LANG_KEY) !== lang) setShared(LANG_KEY, lang);
     });
     cx.timer.every(1000, cx => this.poll(cx));
@@ -330,7 +453,7 @@ export default class Files extends View {
   show(path, cx) {
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     this.md = null; this.source = false;
-    if (this.img) { exec("rm", ["-rf", parentOf(this.img.abs)]).catch(() => {}); this.img = null; }
+    if (this.img) { rmHere(parentOf(this.img.abs)).catch(() => {}); this.img = null; }
     if (!path || !cx) return;
     if (IMAGE.test(path)) return this.showImage(path, cx);
     const context = this.context, root = this.root, on = this.on;
@@ -353,17 +476,24 @@ export default class Files extends View {
 
   // A copy of src (on machine `on`) in this mod's preview folder, here; its absolute path.
   async stage(src, on) {
-    const size = await exec("sh", ["-c", 'wc -c < "$1"', "size", src], { on });
+    const size = here(on)
+      ? await ps(`$ErrorActionPreference = 'Stop'; (Get-Item -LiteralPath ${psq(src)}).Length`)
+      : await exec("sh", ["-c", 'wc -c < "$1"', "size", src], { on });
     if (size.code !== 0) throw new Error((size.stderr || T().imageFailed).trim());
     const bytes = Number(size.stdout.trim());
     if (bytes > MAX_IMAGE) throw new Error(T().imageTooBig(bytesText(bytes)));
-    const dir = `${appHome()}/${PREVIEW_DIR}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    await exec("mkdir", ["-p", dir]);
+    const dir = `${APP()}/${PREVIEW_DIR}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    await mkdirHere(dir);
     const file = `${dir}/${src.split("/").pop()}`;
-    const copy = on
-      ? await exec("scp", ["-p", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", `${await sshTarget(on)}:${src}`, file])
-      : await exec("cp", [src, file]);
-    if (copy.code !== 0) { await exec("rm", ["-rf", dir]).catch(() => {}); throw new Error((copy.stderr || T().imageFailed).trim()); }
+    // Windows: its own OpenSSH scp (messages on stdout) and Copy-Item.
+    const copy = WINLOCAL()
+      ? on
+        ? await ps(`$s = Join-Path $env:SystemRoot 'System32\\OpenSSH\\scp.exe'; & $s -p -o BatchMode=yes -o ConnectTimeout=15 ${psq(`${await sshTarget(on)}:${src}`)} ${psq(file)} 2>&1 | ForEach-Object { "$_" }; exit $LASTEXITCODE`)
+        : await ps(`$ErrorActionPreference = 'Stop'; Copy-Item -LiteralPath ${psq(src)} -Destination ${psq(file)}`)
+      : on
+        ? await exec("scp", ["-p", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", `${await sshTarget(on)}:${src}`, file])
+        : await exec("cp", [src, file]);
+    if (copy.code !== 0) { await rmHere(dir).catch(() => {}); throw new Error((copy.stderr || copy.stdout || T().imageFailed).trim()); }
     return { file, bytes };
   }
 
@@ -396,24 +526,35 @@ export default class Files extends View {
       try {
         const staged = await this.stage(src, on), dir = parentOf(staged.file), bytes = staged.bytes;
         file = `${dir}/${id}.${ext}`;
-        await exec("mv", [staged.file, file]);
-        if (CONVERT.test(path)) {
+        await mvHere(staged.file, file);
+        let w = null, h = null;
+        if (WINLOCAL()) {
+          // System.Drawing reads ICO and TIFF (turned into PNG here); HEIC and AVIF it can't.
+          if (CONVERT.test(path)) {
+            if (!/\.(ico|tiff?)$/i.test(path)) throw new Error(T().imageFailed);
+            const png = `${dir}/${id}.png`;
+            ({ w, h } = await winImage(file, png));
+            await rmHere(file);
+            file = png;
+          } else if (ext !== "svg") {
+            ({ w, h } = await winImage(file).catch(() => ({ w: null, h: null })));
+          }
+        } else if (CONVERT.test(path)) {
           const png = `${dir}/${id}.png`;
           const c = await exec("sips", ["-s", "format", "png", file, "--out", png]);
-          await exec("rm", ["-f", file]);
+          await rmHere(file);
           file = png;
           if (c.code !== 0) throw new Error(T().imageFailed);
         }
-        let w = null, h = null;
-        if (ext !== "svg") {
+        if (ext !== "svg" && !WINLOCAL()) {
           const d = await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file]);
           w = Number(d.stdout.match(/pixelWidth:\s*(\d+)/)?.[1]) || null;
           h = Number(d.stdout.match(/pixelHeight:\s*(\d+)/)?.[1]) || null;
         }
-        if (this.file !== path || key() !== context) { await exec("rm", ["-rf", parentOf(file)]); return; }
-        this.img = { rel: file.slice(appHome().length + 1), abs: file, local: on ? null : src, w, h, bytes };
+        if (this.file !== path || key() !== context) { await rmHere(parentOf(file)); return; }
+        this.img = { rel: file.slice(APP().length + 1), abs: file, local: on ? null : src, w, h, bytes };
       } catch (e) {
-        if (file) exec("rm", ["-rf", parentOf(file)]).catch(() => {});
+        if (file) rmHere(parentOf(file)).catch(() => {});
         if (this.file === path && key() === context) this.fileError = String(e.message ?? e);
       } finally { cx.notify(); }
     });
@@ -433,7 +574,7 @@ export default class Files extends View {
           .child(div().flex_1().min_w(0).truncate().child(info))
           .child(div().id("files-open-preview").px(8).py(3).rounded(6).cursor_pointer().text_color(t.muted)
             .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click(() => exec("open", ["-a", "Preview", img.local ?? img.abs]).catch(() => {}))
+            .on_click(() => (WINLOCAL() ? exec("explorer", [native(img.local ?? img.abs)]) : exec("open", ["-a", "Preview", img.local ?? img.abs])).catch(() => {}))
             .child(T().openInPreview)));
     }
     if (this.md !== null && !this.source) {
@@ -449,7 +590,7 @@ export default class Files extends View {
     const target = path
       ? { path: `${this.root}/${path}`, name: path.split("/").pop(), dir, on: this.on ?? null, from: this.me }
       : { path: this.root, name: this.root.split("/").pop(), dir: true, root: true, on: this.on ?? null, from: this.me };
-    openOverlay({ mod: "files-transfer", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target } });
+    openOverlay({ mod: "files-bridge", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target } });
   }
 
   // A choice made in the menu or the confirmation, for this panel.
@@ -460,63 +601,81 @@ export default class Files extends View {
     setShared(REQUEST, null);
     const { action, path, name, dir, on } = req;
     if (action === "delete") {
-      openOverlay({ mod: "files-transfer", kind: "dialog", width: 420, height: 176, props: { confirm: { path, name, dir, on, from: this.me } } });
+      openOverlay({ mod: "files-bridge", kind: "dialog", width: 420, height: 176, props: { confirm: { path, name, dir, on, from: this.me } } });
       return;
     }
     if (action === "new-file" || action === "new-folder" || action === "rename") {
       // New entries go into the folder clicked, or beside the file clicked.
       const folder = action === "rename" ? parentOf(path) : dir ? path : parentOf(path);
-      openOverlay({ mod: "files-transfer", kind: "dialog", width: 440, height: 214,
+      openOverlay({ mod: "files-bridge", kind: "dialog", width: 440, height: 214,
         props: { ask: { kind: action, folder, path, name, dir, on, from: this.me } } });
       return;
     }
     cx.spawn(async cx => {
       try {
-        if (action === "copy") {
-          await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", path]);
-          notify({ title: T().pathCopied, body: path, level: "info", timeout: 2500 });
+        if (action === "copy-file") {
+          // Here: straight to the clipboard. Remote: fetched into CLIP_DIR first (see poll).
+          if (on) await this.download(path, name, dir, on, true);
+          else await this.clip(path, name);
+        } else if (action === "copy") {
+          const text = on ? path : native(path);
+          if (window()?.platform === "windows") {
+            const r = await ps(`Set-Clipboard -Value ${psq(text)}`);
+            if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
+          } else await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", path]);
+          notify({ title: T().pathCopied, body: text, level: "info", timeout: 2500 });
         } else if (action === "reveal") {
-          await exec("open", ["-R", path]);
+          // Explorer exits 1 even when it worked.
+          if (WINLOCAL()) await exec("explorer", [`/select,${native(path)}`]);
+          else await exec("open", ["-R", path]);
         } else if (action === "download") {
           await this.download(path, name, dir, on);
         } else if (action === "paste") {
           await this.paste(dir ? path : parentOf(path), on);
         } else if (action === "trash") {
           if (on || path === this.root || path.split("/").filter(Boolean).length < 2) throw new Error(T().tooDangerous(path));
-          const r = await exec("trash", [path]);
+          const r = WINLOCAL()
+            ? await ps(`Add-Type -AssemblyName Microsoft.VisualBasic; $p = ${psq(native(path))}; if (Test-Path -LiteralPath $p -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') }`)
+            : await exec("trash", [path]);
           if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
-          notify({ title: T().trashed(name), body: path.replace(home(), "~"), level: "success", timeout: 4000 });
+          notify({ title: T().trashed(name), body: path.replace(HOME(), "~"), level: "success", timeout: 4000 });
           if (this.file && `${this.root}/${this.file}`.startsWith(path)) this.show(null);
           this.refresh(cx);
         } else if (action === "create-file" || action === "create-folder") {
           const target = `${req.folder}/${req.value}`;
-          const r = await exec("sh", ["-c", action === "create-file" ? MAKE_FILE : MAKE_FOLDER, "make", target], { on });
+          const r = here(on)
+            ? await ps(`$ErrorActionPreference = 'Stop'; ` + (action === "create-file" ? WIN_MAKE_FILE : WIN_MAKE_FOLDER)(target))
+            : await exec("sh", ["-c", action === "create-file" ? MAKE_FILE : MAKE_FOLDER, "make", target], { on });
           if (r.code === 17) throw new Error(T().exists(req.value));
           if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
-          notify({ title: T().created(req.value), body: on ? `${on}:${target}` : target.replace(home(), "~"), level: "success", timeout: 3000 });
+          notify({ title: T().created(req.value), body: on ? `${on}:${target}` : target.replace(HOME(), "~"), level: "success", timeout: 3000 });
           this.reveal(target, action === "create-folder");
           this.refresh(cx);
         } else if (action === "rename-yes") {
           const target = `${parentOf(path)}/${req.value}`;
           if (target === path) return;
-          const r = await exec("sh", ["-c", MOVE, "move", path, target], { on });
+          const r = here(on)
+            ? await ps(`$ErrorActionPreference = 'Stop'; ` + WIN_MOVE(path, target))
+            : await exec("sh", ["-c", MOVE, "move", path, target], { on });
           if (r.code === 17) throw new Error(T().exists(req.value));
           if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
-          notify({ title: T().renamed(name, req.value), body: on ? `${on}:${target}` : target.replace(home(), "~"), level: "success", timeout: 3000 });
+          notify({ title: T().renamed(name, req.value), body: on ? `${on}:${target}` : target.replace(HOME(), "~"), level: "success", timeout: 3000 });
           if (this.file && `${this.root}/${this.file}` === path) this.show(null);
           this.reveal(target, dir);
           this.refresh(cx);
         } else if (action === "delete-yes") {
           // Never the shown folder itself, the home folder or a root-level path.
           if (path === this.root || path.split("/").filter(Boolean).length < 2) throw new Error(T().tooDangerous(path));
-          const r = await exec("rm", ["-rf", "--", path], { on });
+          const r = here(on)
+            ? await ps(`$ErrorActionPreference = 'Stop'; Remove-Item -LiteralPath ${psq(path)} -Recurse -Force`, 600000)
+            : await exec("rm", ["-rf", "--", path], { on });
           if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
           notify({ title: T().deleted(name), body: on ? `${on}:${path}` : path, level: "success", timeout: 4000 });
           if (this.file && `${this.root}/${this.file}`.startsWith(path)) this.show(null);
           this.refresh(cx);
         }
       } catch (e) {
-        const what = { download: T().downloadFailed(name), paste: T().uploadFailed(), "delete-yes": T().deleteFailed(name),
+        const what = { "copy-file": T().copyFailed?.(name), download: T().downloadFailed(name), paste: T().uploadFailed(), "delete-yes": T().deleteFailed(name),
           trash: T().trashFailed(name), "create-file": T().createFailed(req.value), "create-folder": T().createFailed(req.value),
           "rename-yes": T().renameFailed(name) }[action] ?? T().failed;
         notify({ title: what, body: String(e.message ?? e), level: "error" });
@@ -527,8 +686,11 @@ export default class Files extends View {
 
   // Files copied in Finder, uploaded into folder (absolute, on the machine `on`).
   async paste(folder, on) {
-    const r = await exec("osascript", ["-l", "JavaScript", "-e", CLIPBOARD]);
-    const files = r.code === 0 ? JSON.parse(r.stdout.trim() || "[]") : [];
+    // Windows: files copied in File Explorer (Ctrl+C) are the clipboard's file drop list.
+    const r = WINLOCAL()
+      ? await ps("ConvertTo-Json -Compress -InputObject @(Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName })")
+      : await exec("osascript", ["-l", "JavaScript", "-e", CLIPBOARD]);
+    const files = r.code === 0 ? [].concat(JSON.parse(r.stdout.trim() || "[]") ?? []).filter(Boolean).map(fwd) : [];
     if (!files.length) return notify({ title: T().nothingToPaste, body: T().nothingToPasteBody, level: "warning", timeout: 5000 });
     await this.upload(files, folder, on);
   }
@@ -554,26 +716,56 @@ export default class Files extends View {
     this.selected = { path: rel, dir };
   }
 
-  async download(path, name, dir, on) {
-    const src = on ? `${await sshTarget(on)}:${path}` : path;
-    const status = `${appHome()}/data/files-transfer/${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const r = await exec("sh", ["-c", FETCH, "fetch", src, `${home()}/Downloads`, name, status, on ? "scp" : "cp", dir ? "1" : "0"]);
+  // Puts a file or folder on this computer on the clipboard, as Ctrl+C in File Explorer or ⌘C in
+  // Finder does.
+  async clip(path, name) {
+    const r = WINLOCAL()
+      ? await ps(`$ErrorActionPreference = 'Stop'; Set-Clipboard -LiteralPath ${psq(native(path))}`)
+      : await exec("osascript", ["-l", "JavaScript", "-e", CLIPBOARD_SET, path]);
     if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
-    this.jobs.push({ kind: "download", status, name });
+    notify({ title: T().copied(name), body: T().copiedBody, level: "success", timeout: 4000 });
+  }
+
+  // clip: a remote file for the clipboard, fetched into its own folder under CLIP_DIR.
+  async download(path, name, dir, on, clip = false) {
+    const src = on ? `${await sshTarget(on)}:${path}` : path;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const status = `${APP()}/data/files-bridge/${id}`;
+    const target = clip ? `${APP()}/${CLIP_DIR}/${id}` : this.downloads ?? `${HOME()}/Downloads`;
+    if (WINLOCAL()) await winDetached("fetch", { status, mode: on ? "scp" : "cp", src, dir: target, name, isDir: Boolean(dir) });
+    else {
+      const r = await exec("sh", ["-c", FETCH, "fetch", src, target, name, status, on ? "scp" : "cp", dir ? "1" : "0"]);
+      if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
+    }
+    this.jobs.push({ kind: clip ? "clip" : "download", status, name, dir: target });
   }
 
   // Local files into dir on the shown folder's machine: into a temporary folder there
   // first, then into place under free names (PLACE), so nothing is overwritten.
   async upload(files, dir, on) {
-    const mk = await exec("mktemp", ["-d", `${dir}/.herdr-upload.XXXXXX`], { on });
-    if (mk.code !== 0) throw new Error((mk.stderr || `exit ${mk.code}`).trim());
-    const tmp = mk.stdout.trim();
+    let tmp;
+    if (here(on)) {
+      tmp = `${dir}/.herdr-upload.${Math.random().toString(36).slice(2, 10)}`;
+      const mk = await mkdirHere(tmp);
+      if (mk.code !== 0) throw new Error((mk.stderr || `exit ${mk.code}`).trim());
+    } else {
+      const mk = await exec("mktemp", ["-d", `${dir}/.herdr-upload.XXXXXX`], { on });
+      if (mk.code !== 0) throw new Error((mk.stderr || `exit ${mk.code}`).trim());
+      tmp = mk.stdout.trim();
+    }
+    // Never upload into the folder above (or "/") when the temporary folder isn't what was asked for.
+    if (!tmp.startsWith(`${dir}/.herdr-upload.`)) throw new Error(`Unexpected temporary folder: ${tmp || "(none)"}`);
     const dest = on ? `${await sshTarget(on)}:${tmp}/` : `${tmp}/`;
-    const status = `${appHome()}/data/files-transfer/${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const r = await exec("sh", ["-c", SEND, "send", status, on ? "scp" : "cp", dest, ...files]);
-    if (r.code !== 0) {
-      await exec("rm", ["-rf", "--", tmp], { on }).catch(() => {});
-      throw new Error((r.stderr || `exit ${r.code}`).trim());
+    const status = `${APP()}/data/files-bridge/${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    try {
+      if (WINLOCAL()) await winDetached("send", { status, mode: on ? "scp" : "cp", files, dest });
+      else {
+        const r = await exec("sh", ["-c", SEND, "send", status, on ? "scp" : "cp", dest, ...files]);
+        if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
+      }
+    } catch (e) {
+      await (here(on) ? rmHere(tmp) : exec("rm", ["-rf", "--", tmp], { on })).catch(() => {});
+      throw e;
     }
     const name = files.length === 1 ? files[0].split("/").pop() : T().items(files.length);
     this.jobs.push({ kind: "upload", status, name, tmp, dir, on });
@@ -592,25 +784,33 @@ export default class Files extends View {
         const ok = code.trim() === "0";
         const log = (await readTextFile(`${job.status}.log`).catch(() => null))?.trim();
         const fail = log?.split("\n").pop() || T().code(code.trim());
-        if (job.kind === "download") {
-          const dest = (await readTextFile(`${job.status}.dest`).catch(() => null)) || `${home()}/Downloads/${job.name}`;
-          if (ok) notify({ title: T().downloaded(dest.split("/").pop()), body: dest.replace(home(), "~"), level: "success", timeout: 6000 });
+        if (job.kind === "clip") {
+          const dest = await readTextFile(`${job.status}.dest`).catch(() => null);
+          try {
+            if (!ok || !dest) throw new Error(fail);
+            await this.clip(dest, job.name);
+          } catch (e) { notify({ title: T().copyFailed(job.name), body: String(e.message ?? e), level: "error" }); }
+        } else if (job.kind === "download") {
+          const dest = (await readTextFile(`${job.status}.dest`).catch(() => null)) || `${job.dir}/${job.name}`;
+          if (ok) notify({ title: T().downloaded(dest.split("/").pop()), body: dest.replace(HOME(), "~"), level: "success", timeout: 6000 });
           else notify({ title: T().downloadFailed(job.name), body: fail, level: "error" });
         } else {
           try {
             if (!ok) throw new Error(fail);
-            const r = await exec("sh", ["-c", PLACE, "place", job.tmp, job.dir], { on: job.on });
+            const r = here(job.on)
+              ? await ps(`& ${psq(WIN_SCRIPT())} -Op place -Tmp ${psq(job.tmp)} -Dir ${psq(job.dir)}`)
+              : await exec("sh", ["-c", PLACE, "place", job.tmp, job.dir], { on: job.on });
             if (r.code !== 0) throw new Error((r.stderr || `exit ${r.code}`).trim());
             const names = r.stdout.trim().split("\n").filter(Boolean);
             notify({ title: T().uploaded(names.length === 1 ? names[0] : T().items(names.length)),
-              body: job.on ? `${job.on}:${job.dir}` : job.dir.replace(home(), "~"), level: "success", timeout: 6000 });
+              body: job.on ? `${job.on}:${job.dir}` : job.dir.replace(HOME(), "~"), level: "success", timeout: 6000 });
           } catch (e) {
             notify({ title: T().uploadFailed(job.name), body: String(e.message ?? e), level: "error" });
           }
-          await exec("rm", ["-rf", "--", job.tmp], { on: job.on }).catch(() => {});
+          await (here(job.on) ? rmHere(job.tmp) : exec("rm", ["-rf", "--", job.tmp], { on: job.on })).catch(() => {});
           this.refresh(cx);
         }
-        await exec("rm", ["-f", job.status, `${job.status}.log`, `${job.status}.dest`]).catch(() => {});
+        await rmHere(job.status, `${job.status}.log`, `${job.status}.dest`, `${job.status}.json`).catch(() => {});
       }
       if (changed) cx.notify();
     });
@@ -619,6 +819,7 @@ export default class Files extends View {
   // Files dragged in from Finder: uploaded into dir (a folder inside the shown one, "" for it).
   drop(paths, dir, cx) {
     if (!paths?.length || !this.root) return;
+    if (WINLOCAL()) paths = paths.map(fwd);
     const target = dir ? `${this.root}/${dir}` : this.root, on = this.on ?? null;
     cx.spawn(async cx => {
       try { await this.upload(paths, target, on); }
@@ -644,13 +845,17 @@ export default class Files extends View {
       })
       .children(list.map((it, n) => {
         if (!it) return div().mx(7).my(4).h(1).bg(t.border);
-        const i = items.indexOf(it), danger = it[0] === "delete";
+        // As Herdr's own menu: the keyboard's row (↑/↓) on `selected`, the pointer's on `hover`,
+        // so the two never look the same; red only for the destructive row. The shortcut hint is
+        // `muted`, not Herdr's `dim`: dim measured 2.8:1 on the popover, muted 5.3:1 (WCAG AA).
+        const i = items.indexOf(it), danger = it[0] === "delete" || it[0] === "trash";
+        const icon = it[2] ? svg(it[2].includes("/") ? it[2] : `${DIR}/${it[2]}`).size(14).flex_none().text_color(danger ? t.ansi1 : t.muted) : div().w(14).flex_none();
         return h_flex().id(`fm-${n}`).h(MENU_ROW).px(8).gap(9).rounded(7).items_center().cursor_pointer()
-          .when(i === this.at, el => el.bg(t.hover)).hover(s => s.bg(t.hover))
-          .on_hover((on, cx) => { if (on && this.at !== i) { this.at = i; cx.notify(); } })
+          .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
           .on_click(() => choose(it))
-          .child(svg(`${DIR}/${it[2]}`).size(14).flex_none().text_color(danger ? t.ansi1 : t.muted))
-          .child(div().flex_1().min_w(0).truncate().text_color(danger ? t.ansi1 : t.foreground).child(it[1]));
+          .child(icon)
+          .child(div().flex_1().min_w(0).truncate().text_color(danger ? t.ansi1 : t.foreground).child(it[1]))
+          .when(Boolean(it[3]), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(it[3])));
       }));
   }
 
@@ -671,7 +876,8 @@ export default class Files extends View {
 
   submitAsk() {
     const a = props().ask, value = this.text.trim();
-    if (!validName(value)) { this.askError = T().badName; return; }
+    const win = WINLOCAL() && !a.on;
+    if (!validName(value, win)) { this.askError = win ? T().badWinName : T().badName; return; }
     const action = { "new-file": "create-file", "new-folder": "create-folder", rename: "rename-yes" }[a.kind];
     setShared(REQUEST, { id: `${Date.now()}-${Math.random()}`, action, ...a, value });
     closeOverlay(props().overlay);
@@ -680,7 +886,7 @@ export default class Files extends View {
   ask(t) {
     const a = props().ask;
     const title = a.kind === "rename" ? T().renameTitle(a.name) : a.kind === "new-file" ? T().newFileTitle : T().newFolderTitle;
-    const where = a.on ? `${a.on}:${a.folder}` : a.folder.replace(home(), "~");
+    const where = a.on ? `${a.on}:${a.folder}` : a.folder.replace(HOME(), "~");
     const button = (id, label, primary, act) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1()
       .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
       .text_size(12.5).cursor_pointer().hover(s => s.opacity(0.88)).on_click(act).child(label);
@@ -753,7 +959,7 @@ export default class Files extends View {
     const t = theme(), dark = Boolean(settings().dark);
     return v_flex().id("files").track_focus(this.keys).size_full().min_h(0)
       .on_key_down((e, cx) => {
-        if (e.keystroke === "cmd-v") { cx.stop_propagation(); this.pasteKey(cx); }
+        if ((e.keystroke === "cmd-v" || (WINLOCAL() && e.keystroke === "ctrl-v"))) { cx.stop_propagation(); this.pasteKey(cx); }
         else if (e.keystroke === "escape" && this.selected) { cx.stop_propagation(); this.selected = null; cx.notify(); }
       })
       // Sizes arrive in window points; element sizes are given at zoom 1.
@@ -781,6 +987,6 @@ export default class Files extends View {
       .when(Boolean(this.file), el => el.child(this.preview(t)))
       .when(this.jobs.length > 0, el => el.child(h_flex().h(30).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(12).text_color(t.muted)
         .child(svg(`${DIR}/spinner.svg`).size(12).flex_none().text_color(t.working).spin(900))
-        .child(div().flex_1().min_w(0).truncate().child(this.jobs.length === 1 ? T()[this.jobs[0].kind === "upload" ? "uploading" : "downloading"](this.jobs[0].name) : T().transferring(this.jobs.length)))));
+        .child(div().flex_1().min_w(0).truncate().child(this.jobs.length === 1 ? T()[{ upload: "uploading", clip: "copying" }[this.jobs[0].kind] ?? "downloading"](this.jobs[0].name) : T().transferring(this.jobs.length)))));
   }
 }

@@ -1,64 +1,86 @@
-# Files Transfer for Herdr
+# Files Bridge for Herdr
 
-**Herdr's Files panel with file transfer.** Right-click a file or folder to download it to your Mac, paste files copied in Finder to upload them, create, rename, move to the Trash or delete, or copy a path. It works the same on this computer and on remote machines your spaces run on over ssh. Files and folders show VS Code's colored icons.
+**Herdr's Files panel with file transfer, on Windows and macOS.** Right-click a file or folder on a remote machine to copy it and paste it straight into File Explorer or Finder, or download it. Copy files on your computer and paste them into a folder on the server. Rename, delete or copy a path. It works the same on this computer and on remote machines your spaces run on over ssh. Files and folders show VS Code's colored icons.
 
-![Files Transfer menu](preview.png)
+![Files Bridge menu](preview.png)
 
 A mod for the [Herdr](https://herdr.dev) desktop app. It replaces the shipped Files panel.
 
-## What it does
+## The menu
 
-- **Download** a file or a whole folder to `~/Downloads`. From a remote space it copies with `scp` through the same ssh address Herdr uses for that machine. Big files are fine: transfers run in the background, with a line at the bottom of the panel while they go and a notification when they're done.
-- **Upload:** copy files or folders in Finder (⌘C), right-click a folder in Files and choose **Paste into this folder** (or right-click empty space to paste into the folder shown). Or click a row and press **⌘V**: it pastes into the selected folder, beside the selected file, or into the shown folder when nothing is selected. Dragging files from Finder onto the panel does the same.
-- **Never overwrites:** if the name is taken, the new copy becomes `name (1).ext`. Unfinished transfers sit in a hidden temporary folder, so a half-copied file never appears under its real name.
-- **New file**, **New folder** and **Rename**, in a small name dialog. Existing names are refused, never replaced.
-- **Move to Trash** on this Mac (Finder's Put Back works). On a remote machine, which has no Trash, **Delete** asks first and deletes permanently.
-- **Previews:** Markdown drawn formatted (with a Source toggle) and images fitted to the panel, HEIC and TIFF included, from remote machines too. Pair it with [Preview Plus](https://github.com/linziyanleo/herdr-mods/tree/main/preview-plus) for PDFs, zoom and Markdown links (see below).
-- **Copy path**, and **Reveal in Finder** for local files.
-- **1184 icons** from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), matched the way VS Code does (`package.json`, `app.spec.ts`, `src/`, `.github/`…), with light-theme variants.
-- English or Russian, following the language of macOS.
+| On a file or folder | On empty space |
+| --- | --- |
+| **Copy**: the file itself, ready for Ctrl+V in File Explorer (⌘V in Finder) or Paste here | **Paste here** |
+| **Copy path** | **Copy path** (of the shown folder) |
+| **Paste here** (Ctrl+V / ⌘V) | **New file…** |
+| **Download** (remote) or **Show in Explorer / Finder** (this computer) | **New folder…** |
+| **Rename…** | |
+| **Delete** (this computer: to the Recycle Bin or Trash) or **Delete…** (remote: asks first, then deletes for good) | |
+
+- **Copy from a server:** the file is fetched in the background first (a line at the bottom of the panel says "Copying…"), then put on the clipboard. Fetched copies are kept for a day, so you can paste later.
+- **Download** goes to your Downloads folder, wherever it is (on Windows, OneDrive or another drive included).
+- **Paste / upload:** copy files or folders in File Explorer (Ctrl+C) or Finder (⌘C), then **Paste here**. Or click a row and press Ctrl+V / ⌘V: it pastes into the selected folder, beside the selected file, or into the shown folder. Dragging files onto the panel does the same.
+- **Never overwrites:** a taken name becomes `name (1).ext`. Unfinished transfers sit in a hidden temporary folder, so a half-copied file never shows under its real name.
+- **Previews:** Markdown drawn formatted (with a Source toggle) and images fitted to the panel, from remote machines too.
+- English or Russian, following the system language.
 
 ## Install
 
 Ask the agent running in Herdr:
 
 ```
-Add the Herdr mod from https://github.com/vladimiryakimenko/herdr-files-transfer
+Add the Herdr mod from https://github.com/Flabib/herdr-files-bridge
 ```
 
-Or from a terminal, with Herdr running:
+Or, with Herdr running:
+
+**Windows** (PowerShell):
+
+```powershell
+git clone https://github.com/Flabib/herdr-files-bridge
+powershell -ExecutionPolicy Bypass -File herdr-files-bridge\install.ps1
+```
+
+**macOS**:
 
 ```sh
-git clone https://github.com/vladimiryakimenko/herdr-files-transfer
-sh herdr-files-transfer/install.sh
+git clone https://github.com/Flabib/herdr-files-bridge
+sh herdr-files-bridge/install.sh
 ```
 
-`install.sh` copies `mods/files-transfer` into `~/.config/herdr-app/mods/` and points the Files panel of the layout on screen at it. Herdr's own layouts are read-only, so a shipped one (`main`) is cloned first as `main-files-transfer` and the window switches to it. Run it again to update the mod.
+No git? Download the ZIP from GitHub (Code → Download ZIP), unzip it and run the same script.
 
-By hand: copy `mods/files-transfer` to `~/.config/herdr-app/mods/`, then in your layout's JSON (clone a shipped one first: `herdr-app do layout.clone '{"name":"main","as":"my-main"}'`) change the Files block's `"mod": "files"` to `"mod": "files-transfer"`, keeping its `"id": "files"`. Check it with `herdr-app check ~/.config/herdr-app/mods/files-transfer`.
+The script copies `mods/files-bridge` into Herdr's `mods` folder and points the Files panel of the layout on screen at it. Herdr's own layouts are read-only, so a shipped one (`main`) is cloned first as `main-files-bridge` and the window switches to it. Run it again to update. If you used Files Transfer or File Icons before, the script swaps that panel for this one.
 
-**Uninstall:** switch layouts back (ctrl-shift-l), delete `~/.config/herdr-app/mods/files-transfer` and the cloned layout file.
+By hand: copy `mods/files-bridge` to `~/.config/herdr-app/mods/` (on Windows `%USERPROFILE%\.config\herdr-app\mods\`), then in your layout's JSON (clone a shipped one first: `herdr-app do layout.clone --name main --as my-main`) change the Files block's `"mod": "files"` to `"mod": "files-bridge"`, keeping its `"id": "files"`. Check it with `herdr-app check <that folder>`.
 
-## With Preview Plus
-
-[Preview Plus](https://github.com/linziyanleo/herdr-mods/tree/main/preview-plus) by linziyanleo adds PDF pages, image zoom and followable Markdown links. Install its `mods/preview-plus/` too, then make your layout's Files block a stack of the two (keep `"id": "files"`):
-
-```json
-{ "id": "files", "type": "stack", "active": "files-plus-tree", "children": [
-  { "id": "files-plus-tree", "type": "block", "content": { "mod": "files-transfer", "props": { "previewStack": "files" } } },
-  { "id": "preview-plus", "type": "block", "content": { "mod": "preview-plus", "props": { "previewStack": "files" } } } ] }
-```
-
-Clicking Markdown, PNG, JPEG, WebP, SVG or PDF then opens it in Preview Plus, and its ← comes back to the tree. Remote images and PDFs are copied to this Mac first, since Preview Plus reads only local media. Other files keep the built-in preview.
+**Uninstall:** switch layouts back (ctrl-shift-l), then delete the `mods/files-bridge` folder and the cloned layout file.
 
 ## Requirements
 
-- The Herdr desktop app, macOS. Paste, Copy path and Reveal in Finder use macOS tools (`osascript`, `pbcopy`, `open`).
-- For remote machines: `scp` here and ssh access with keys or an agent (no password prompts: it runs with `BatchMode=yes`). Machines added to Herdr through ssh already have this.
+**Windows 10 or 11**, nothing to install beyond Herdr:
+
+- Windows PowerShell 5.1 (built in). The mod runs it with `-ExecutionPolicy Bypass`; if your organization blocks that by Group Policy, the mod can't work.
+- OpenSSH Client (built in on Windows 10 1809 and later; check Settings → System → Optional features). Transfers use `C:\Windows\System32\OpenSSH\scp.exe`.
+- No WSL and no Git Bash. Git for Windows is only used, if it is there, for the change marks in the tree.
+
+**macOS**: `scp` and the tools that come with macOS.
+
+**Remote machines**: added to Herdr through ssh, with a key or an agent (no password prompts: transfers run with `BatchMode=yes`). A Unix shell with `sh`, `mktemp`, `mv`, `ln`, `rm`, and SFTP enabled (the default in OpenSSH).
+
+Linux desktops are not supported.
 
 ## What it runs
 
-`trash` (macOS) for Move to Trash; `sips` for image previews; `sh` and `git` in the shown folder to list it and mark changes, like Herdr's own Files panel. For transfers: `scp`, `cp`, `mktemp` and `mv`/`ln` on the target machine, `rm -rf` when you delete. `defaults read -g AppleLanguages` once, for the language. `hc machine ls` to find a machine's ssh address. No network requests of its own; no data leaves your machines.
+**Windows:** `powershell.exe` for listing folders, the clipboard, the Recycle Bin, image previews, the language (`Get-UICulture`) and the Downloads folder; `scp.exe` for transfers; `explorer.exe` for Show in Explorer and Open; `git` if present.
+**macOS:** `sh`, `scp`, `cp`, `trash`, `sips`, `open`, `pbcopy`, `osascript` (clipboard), `defaults read -g AppleLanguages`, `git`.
+**On a remote machine:** `mktemp`, `mv`, `ln`, `mkdir`, `rm -rf` when you delete, and `sh`/`git` to list folders like Herdr's own Files panel.
+
+It uses `hc machine ls` to find a machine's ssh address. No network requests of its own beyond scp to your machines; no data leaves them.
+
+## Status
+
+Built and tested on Windows 11 with Herdr's desktop app and remote machines over ssh. The macOS code comes from Files Transfer; the parts added here (Copy as a file, the new menu order and labels) were written for macOS too but have not been tested on a Mac yet. Reports are welcome.
 
 ## Updating the icons
 
@@ -69,12 +91,4 @@ node tools/build-icons.mjs 5.41.0     # another one
 
 ## Credits and license
 
-Code: Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Based on [File Icons](https://github.com/amster93/herdr-file-icons) by amster93, which is built from Herdr's shipped `files` mod. Icons: [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT, see [mods/files-transfer/LICENSE-material-icon-theme.txt](mods/files-transfer/LICENSE-material-icon-theme.txt). Menu glyphs and chevrons: [Lucide](https://lucide.dev), ISC, see [LICENSE-Lucide.txt](LICENSE-Lucide.txt).
-
----
-
-## По-русски
-
-Панель Files для Herdr с передачей файлов. Правый клик по файлу или папке: **скачать** в «Загрузки», **вставить** файлы, скопированные в Finder (загрузка на сервер; или выделите строку и нажмите ⌘V), **новый файл**, **новая папка**, **переименовать**, **в Корзину** (на сервере: удалить с подтверждением), **скопировать путь**, **показать в Finder**. Markdown показывается отформатированным, картинки открываются на просмотр; вместе с Preview Plus ещё PDF и масштаб. Работает и на этом компьютере, и на удалённых машинах по ssh. Файлы можно перетаскивать из Finder в панель. Существующие файлы не перезаписываются: копия получает имя `имя (1).ext`.
-
-Установка, при запущенном Herdr: `sh install.sh` из этой папки. Или попросите агента в Herdr: «Add the Herdr mod from https://github.com/vladimiryakimenko/herdr-files-transfer».
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Files Bridge is a modified version of [Files Transfer](https://github.com/vladimiryakimenko/herdr-files-transfer) by vladimiryakimenko, which builds on [File Icons](https://github.com/amster93/herdr-file-icons) by amster93 and Herdr's shipped `files` mod. Icons: [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT, see [mods/files-bridge/LICENSE-material-icon-theme.txt](mods/files-bridge/LICENSE-material-icon-theme.txt). Menu glyphs and chevrons: [Lucide](https://lucide.dev), ISC, see [LICENSE-Lucide.txt](LICENSE-Lucide.txt).

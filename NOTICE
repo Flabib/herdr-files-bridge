@@ -1,19 +1,28 @@
-Files Transfer for Herdr
+Files Bridge for Herdr
+https://github.com/Flabib/herdr-files-bridge
 
-This product is a modified version of File Icons for Herdr
-(https://github.com/amster93/herdr-file-icons, Apache-2.0), which is itself
-modified from the Herdr app's shipped `files` mod
+This product is a modified version of Files Transfer for Herdr by vladimiryakimenko
+(https://github.com/vladimiryakimenko/herdr-files-transfer, Apache-2.0), which is a
+modified version of File Icons for Herdr (https://github.com/amster93/herdr-file-icons,
+Apache-2.0), itself modified from the Herdr app's shipped `files` mod
 (https://github.com/herdrdev/herdr-app, Apache-2.0).
 
-Changes in Files Transfer: a right-click menu on files and folders (download to
-~/Downloads, paste/upload from Finder, copy path, reveal in Finder, new file,
-new folder, rename, move to Trash, delete with confirmation), Markdown and
-image previews, a hand-off to Preview Plus when paired, drag-and-drop upload, background transfers over scp for remote
-machines, English and Russian interface text, the install script, and the
-mod's renaming to files-transfer.
+Changes in Files Bridge: native Windows support with only what Windows ships (PowerShell,
+Windows' OpenSSH scp and File Explorer; windows.ps1 runs the transfers and the free-name
+placing), Copy to the clipboard as a file (Windows and macOS), a reorganised right-click
+menu, the real Downloads folder on Windows, a guard against uploading when the temporary
+folder isn't the one asked for, a Windows install script, and the mod's renaming to
+files-bridge.
 
-Icons in mods/files-transfer/icons/ come from Material Icon Theme
+Changes in Files Transfer: a right-click menu on files and folders (download to
+~/Downloads, paste/upload from Finder, copy path, reveal in Finder, new file, new folder,
+rename, move to Trash, delete with confirmation), Markdown and image previews, a hand-off
+to Preview Plus when paired, drag-and-drop upload, background transfers over scp for
+remote machines, English and Russian interface text, the install script, and the mod's
+renaming to files-transfer.
+
+Icons in mods/files-bridge/icons/ come from Material Icon Theme
 (https://github.com/material-extensions/vscode-material-icon-theme), MIT.
 Menu and chevron glyphs come from Lucide (https://lucide.dev), ISC.
-finder.svg and spinner.svg are copied from the Herdr app's workspace-chrome
-mod (Apache-2.0).
+finder.svg, spinner.svg, folder.svg and square-pen.svg are copied from the Herdr app's
+workspace-chrome mod (Apache-2.0).
