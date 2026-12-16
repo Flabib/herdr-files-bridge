@@ -345,7 +345,9 @@ async function directory(path, on) {
 export default class Files extends View {
   init(_props, cx) {
     if (props()?.ask) return this.initAsk(cx);
-    if (props()?.menu || props()?.confirm) { this.at = 0; this.handle = cx.focus_handle(); this.handle.focus(); return; }
+    // The menu's keyboard row: none after a right-click (only the pointer's row lights up, on
+    // hover), the first after Shift+F10 / the Menu key, which need a place to start.
+    if (props()?.menu || props()?.confirm) { this.at = props()?.keys ? 0 : -1; this.handle = cx.focus_handle(); this.handle.focus(); return; }
     // Which panel a menu choice is for: the one that opened the menu.
     this.me = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     this.jobs = [];
@@ -593,11 +595,12 @@ export default class Files extends View {
   }
 
   // path: inside the shown folder ("" for the folder itself). at: window pixels, else the pointer.
-  openMenu(path, dir, at = null) {
+  // keys: opened from the keyboard, so its first row starts highlighted.
+  openMenu(path, dir, at = null, keys = false) {
     const target = path
       ? { path: `${this.root}/${path}`, name: path.split("/").pop(), dir, on: this.on ?? null, from: this.me }
       : { path: this.root, name: this.root.split("/").pop(), dir: true, root: true, on: this.on ?? null, from: this.me };
-    openOverlay({ mod: "files-bridge", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target }, ...(at ? { at } : {}) });
+    openOverlay({ mod: "files-bridge", kind: "popup", width: 250, height: menuHeight(MENU(target)), props: { menu: target, keys }, ...(at ? { at } : {}) });
   }
 
   // The tree's rows as drawn, top to bottom (same order and limits as rows()): what the arrow
@@ -622,7 +625,7 @@ export default class Files extends View {
     let to = null;
     if (k === "shift-f10" || k === "menu") {
       if (!this.root) return false;
-      this.openMenu(row ? row.path : "", row ? row.dir : true, this.rowPoint(at));
+      this.openMenu(row ? row.path : "", row ? row.dir : true, this.rowPoint(at), true);
       return true;
     }
     if (!list.length) return false;
@@ -909,8 +912,8 @@ export default class Files extends View {
     return v_flex().id("files-menu").track_focus(this.handle).w_full().p(5).bg(t.popover).text_size(12.8)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.at = (this.at + 1) % items.length;
-        else if (e.key === "up") this.at = (this.at + items.length - 1) % items.length;
-        else if (e.key === "enter") choose(items[this.at]);
+        else if (e.key === "up") this.at = this.at < 0 ? items.length - 1 : (this.at + items.length - 1) % items.length;
+        else if (e.key === "enter") { if (this.at >= 0) choose(items[this.at]); }
         else if (e.key === "escape") closeOverlay(props().overlay);
         else return;
         cx.notify();
